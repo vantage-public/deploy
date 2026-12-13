@@ -1,0 +1,135 @@
+# Builds an app's image and proposes it as the version to run.
+#
+# An app's repository calls this from its main:
+#
+#   jobs:
+#     deploy:
+#       uses: vantage-public/deploy/.github/workflows/deploy.yaml@main
+#       with:
+#         app: books
+#       secrets: inherit
+#
+# The image goes to the shared registry as apps/<app>:<version>. The version is then proposed to
+# vantage-public/gitops as a pull request that changes one line of apps/<app>.yaml; merging it is
+# the release, and only an admin of that repository can.
+#
+# Google admits this workflow file, called from a protected main of a repository of this
+# organisation, and nothing else (vantage-terraform, apps-release.tf). The pull request is opened
+# as the organisation's GitHub App `vantage-release`, which can reach the gitops repository only.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app's name on the cluster (its entry in vantage-terraform's list of apps).
+        type: string
+        required: true
+      api:
+        description: The Dockerfile's API build argument (which api/<name>.yaml the image serves), when it takes one.
+        type: string
+        default: ''
+    secrets:
+      RELEASE_APP_KEY:
+        description: The private key of the GitHub App that opens the pull request (an organisation secret).
+        required: true
+
+permissions: {}
+
+env:
+  REGISTRY: europe-west2-docker.pkg.dev
+  IMAGE: europe-west2-docker.pkg.dev/inlaid-agility-461020-e4/apps/${{ inputs.app }}
+
+jobs:
+  image:
+    # The cluster's nodes are Arm.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check the app's name
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          [[ "$APP" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]] || { echo "::error::app must be lowercase letters, digits and hyphens: '$APP'"; exit 1; }
+
+      # The day and the commit: sorts by time, and names what was built.
+      - name: Version
+        id: version
+        run: echo "version=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: projects/129027965449/locations/global/workloadIdentityPools/golf/providers/apps-release
+          service_account: github-apps-release@inlaid-agility-461020-e4.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Build and push the image
+        env:
+          API: ${{ inputs.api }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gcloud auth configure-docker "$REGISTRY" --quiet
+          docker build ${API:+--build-arg "API=$API"} -t "$IMAGE:$VERSION" .
+          docker push "$IMAGE:$VERSION"
+
+  propose:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    # One proposal per app at a time; a newer build replaces the version in the open one.
+    concurrency:
+      group: propose-${{ inputs.app }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          owner: vantage-public
+          repositories: gitops
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Through GitHub's API, so the commit is signed by GitHub as the App (the gitops repository
+      # takes signed commits only). The branch release/<app> is made from main, or reused when a
+      # proposal for the app is still open.
+      - name: Propose the version to gitops
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP: ${{ inputs.app }}
+          VERSION: ${{ needs.image.outputs.version }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+        run: |
+          repo=vantage-public/gitops
+          branch="release/$APP"
+          file="apps/$APP.yaml"
+
+          main="$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)"
+          if ! gh api "repos/$repo/git/ref/heads/$branch" > /dev/null 2>&1; then
+            gh api "repos/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$main" > /dev/null
+          fi
+
+          # The file's current blob on the branch, when it exists there: an update has to name it.
+          blob="$(gh api "repos/$repo/contents/$file?ref=$branch" --jq .sha 2> /dev/null || true)"
+          gh api -X PUT "repos/$repo/contents/$file" \
+            -f message="$APP $VERSION" \
+            -f content="$(printf 'tag: %s\n' "$VERSION" | base64 -w0)" \
+            -f branch="$branch" ${blob:+-f sha="$blob"} > /dev/null
+
+          body="Runs \`$APP\` at \`$VERSION\`, built from $SOURCE. Merging releases it."
+          if [ -z "$(gh pr list -R "$repo" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create -R "$repo" --head "$branch" --base main --title "$APP $VERSION" --body "$body"
+          else
+            gh pr edit -R "$repo" "$branch" --title "$APP $VERSION" --body "$body"
+          fi
