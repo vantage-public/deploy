@@ -21,9 +21,28 @@ jobs:
 `app` is the app's name on the cluster. Add `api: <name>` when the Dockerfile takes an `API` build
 argument.
 
+A repository that builds more than one app calls the workflow once for each, and names the
+Dockerfile when it isn't the one at the root:
+
+```yaml
+jobs:
+  cms:
+    uses: vantage-public/deploy/.github/workflows/deploy.yaml@main
+    with:
+      app: cms
+      dockerfile: deploy/vantage.Dockerfile
+    secrets: inherit
+  cms-site:
+    uses: vantage-public/deploy/.github/workflows/deploy.yaml@main
+    with:
+      app: cms-site
+      dockerfile: deploy/site.Dockerfile
+    secrets: inherit
+```
+
 On each run it:
 
-1. builds the image at the repository's root for Arm, and pushes it to the shared registry as
+1. builds the image from the repository's root for Arm, and pushes it to the shared registry as
    `apps/<app>:<day>-<commit>`;
 2. opens a pull request on [gitops](https://github.com/vantage-public/gitops) that sets that
    version in `apps/<app>.yaml`, or updates the one already open for the app.
