@@ -29,6 +29,10 @@ on:
         description: The Dockerfile's API build argument (which api/<name>.yaml the image serves), when it takes one.
         type: string
         default: ''
+      dockerfile:
+        description: The Dockerfile's path, for a repository that builds more than one app (one call for each). The build's context stays the repository's root.
+        type: string
+        default: Dockerfile
     secrets:
       RELEASE_APP_KEY:
         description: The private key of the GitHub App that opens the pull request (an organisation secret).
@@ -79,11 +83,12 @@ jobs:
       - name: Build and push the image
         env:
           API: ${{ inputs.api }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
           VERSION: ${{ steps.version.outputs.version }}
           TOKEN: ${{ steps.google.outputs.access_token }}
         run: |
           printf '%s' "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
-          docker build ${API:+--build-arg "API=$API"} -t "$IMAGE:$VERSION" .
+          docker build ${API:+--build-arg "API=$API"} --file "$DOCKERFILE" -t "$IMAGE:$VERSION" .
           docker push "$IMAGE:$VERSION"
 
   propose:
