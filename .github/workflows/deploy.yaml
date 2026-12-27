@@ -46,8 +46,10 @@ env:
 
 jobs:
   image:
-    # The cluster's nodes are Arm.
-    runs-on: ubuntu-24.04-arm
+    # The cluster's nodes are Arm. A job runs on its caller's account: the prod apps' private atk4
+    # repositories pay for WarpBuild runners by use, since GitHub's own minutes there are limited;
+    # this organisation's public repositories use GitHub's free ones.
+    runs-on: ${{ github.repository_owner == 'atk4' && 'warp-ubuntu-2404-arm64-4x' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -93,7 +95,7 @@ jobs:
 
   propose:
     needs: image
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository_owner == 'atk4' && 'warp-ubuntu-2404-x64-2x' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions: {}
     # One proposal per app at a time; a newer build replaces the version in the open one.
