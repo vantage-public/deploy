@@ -33,6 +33,10 @@ on:
         description: The Dockerfile's path, for a repository that builds more than one app (one call for each). The build's context stays the repository's root.
         type: string
         default: Dockerfile
+      images:
+        description: More images of the same app, one per line as `<name>=<Dockerfile>`, built from the repository's root and pushed as apps/<name> at the app's version. They are released with the app (its chart's `workers` name them), so only apps/<app>.yaml is proposed.
+        type: string
+        default: ''
     secrets:
       RELEASE_APP_KEY:
         description: The private key of the GitHub App that opens the pull request (an organisation secret).
@@ -61,11 +65,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the app's name
+      - name: Check the names
         env:
           APP: ${{ inputs.app }}
+          IMAGES: ${{ inputs.images }}
         run: |
           [[ "$APP" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]] || { echo "::error::app must be lowercase letters, digits and hyphens: '$APP'"; exit 1; }
+          while read -r line; do
+            [ -z "$line" ] && continue
+            name="${line%%=*}" file="${line#*=}"
+            [[ "$line" == *=* && "$name" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ && "$name" != "$APP" ]] || { echo "::error::each of images is <name>=<Dockerfile>, the name lowercase letters, digits and hyphens and not the app's: '$line'"; exit 1; }
+            [ -f "$file" ] || { echo "::error::no Dockerfile at '$file' (images: '$line')"; exit 1; }
+          done <<< "$IMAGES"
 
       # The day and the commit: sorts by time, and names what was built.
       - name: Version
@@ -92,6 +103,21 @@ jobs:
           printf '%s' "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
           docker build ${API:+--build-arg "API=$API"} --file "$DOCKERFILE" -t "$IMAGE:$VERSION" .
           docker push "$IMAGE:$VERSION"
+
+      # Pushed before the proposal, like the app's own: a release names images that all exist.
+      - name: Build and push the app's other images
+        if: inputs.images != ''
+        env:
+          IMAGES: ${{ inputs.images }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          while read -r line; do
+            [ -z "$line" ] && continue
+            name="${line%%=*}" file="${line#*=}"
+            image="${IMAGE%/*}/$name:$VERSION"
+            docker build --file "$file" -t "$image" .
+            docker push "$image"
+          done <<< "$IMAGES"
 
   propose:
     needs: image

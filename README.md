@@ -40,6 +40,22 @@ jobs:
     secrets: inherit
 ```
 
+An app made of several images that are released together, such as a server and an agent that runs
+beside it, names the others in `images`, one per line as `<name>=<Dockerfile>`. They are pushed as
+`apps/<name>` at the app's version, and only `apps/<app>.yaml` is proposed: the app's chart runs
+them as its `workers`.
+
+```yaml
+jobs:
+  deploy:
+    uses: vantage-public/deploy/.github/workflows/deploy.yaml@main
+    with:
+      app: books
+      images: |
+        books-agent=agent/Dockerfile
+    secrets: inherit
+```
+
 On each run it:
 
 1. builds the image from the repository's root for Arm, and pushes it to the shared registry as
