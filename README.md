@@ -56,10 +56,16 @@ jobs:
     secrets: inherit
 ```
 
+Images that are stages of one Dockerfile name the stage after `#`, such as
+`books-agent=agent/Dockerfile#agent` and `books-sync=agent/Dockerfile#sync`: what the stages share
+is built once.
+
 On each run it:
 
 1. builds the image from the repository's root for Arm, and pushes it to the shared registry as
-   `apps/<app>:<day>-<commit>`;
+   `apps/<app>:<day>-<commit>`. The build's layers are kept in the registry as
+   `apps/build-cache/<repository id>-<app>:<Dockerfile>`, so the next run rebuilds only what
+   changed;
 2. opens a pull request on [gitops](https://github.com/vantage-public/gitops) that sets that
    version in `apps/<app>.yaml`, or updates the one already open for the app.
 

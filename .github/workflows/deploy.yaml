@@ -34,7 +34,7 @@ on:
         type: string
         default: Dockerfile
       images:
-        description: More images of the same app, one per line as `<name>=<Dockerfile>`, built from the repository's root and pushed as apps/<name> at the app's version. They are released with the app (its chart's `workers` name them), so only apps/<app>.yaml is proposed.
+        description: More images of the same app, one per line as `<name>=<Dockerfile>` or `<name>=<Dockerfile>#<stage>`, built from the repository's root and pushed as apps/<name> at the app's version. Stages of one Dockerfile share its build. They are released with the app (its chart's `workers` name them), so only apps/<app>.yaml is proposed.
         type: string
         default: ''
     secrets:
@@ -73,8 +73,10 @@ jobs:
           [[ "$APP" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]] || { echo "::error::app must be lowercase letters, digits and hyphens: '$APP'"; exit 1; }
           while read -r line; do
             [ -z "$line" ] && continue
-            name="${line%%=*}" file="${line#*=}"
-            [[ "$line" == *=* && "$name" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ && "$name" != "$APP" ]] || { echo "::error::each of images is <name>=<Dockerfile>, the name lowercase letters, digits and hyphens and not the app's: '$line'"; exit 1; }
+            name="${line%%=*}" spec="${line#*=}" file="${spec%%#*}" stage=""
+            [[ "$spec" == *#* ]] && stage="${spec#*#}"
+            [[ "$line" == *=* && "$name" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ && "$name" != "$APP" ]] || { echo "::error::each of images is <name>=<Dockerfile>[#<stage>], the name lowercase letters, digits and hyphens and not the app's: '$line'"; exit 1; }
+            [[ "$spec" != *#* || "$stage" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "::error::a stage is letters, digits, '.', '_' and '-': '$line'"; exit 1; }
             [ -f "$file" ] || { echo "::error::no Dockerfile at '$file' (images: '$line')"; exit 1; }
           done <<< "$IMAGES"
 
@@ -93,30 +95,52 @@ jobs:
           token_format: access_token
           create_credentials_file: false
 
+      - name: Sign in to the registry
+        env:
+          TOKEN: ${{ steps.google.outputs.access_token }}
+        run: printf '%s' "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
+
+      # One BuildKit builder for the run: stages that two images share are built once, and its layers
+      # are kept between runs in the registry, as apps/build-cache/<repository id>-<app>:<Dockerfile>,
+      # so a release rebuilds only what changed since the last one (a Rust image's dependencies, say,
+      # stay cached until its Cargo.lock changes). The calling repository's id comes from GitHub, not
+      # from an input: another repository naming this app can't fill its cache with layers of its
+      # own. One cache image per app: the registry keeps each image's 10 newest versions, and a busy
+      # app mustn't push out a quiet one's cache. A missing cache only makes the build slower.
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
       - name: Build and push the image
         env:
           API: ${{ inputs.api }}
+          APP: ${{ inputs.app }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           VERSION: ${{ steps.version.outputs.version }}
-          TOKEN: ${{ steps.google.outputs.access_token }}
         run: |
-          printf '%s' "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "https://$REGISTRY"
-          docker build ${API:+--build-arg "API=$API"} --file "$DOCKERFILE" -t "$IMAGE:$VERSION" .
-          docker push "$IMAGE:$VERSION"
+          cache="${IMAGE%/*}/build-cache/$GITHUB_REPOSITORY_ID-$APP:$(printf '%s' "$DOCKERFILE" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-120)"
+          # No attestations: the image stays one manifest, as `docker build` pushed it.
+          docker buildx build --platform linux/arm64 --provenance=false ${API:+--build-arg "API=$API"} --file "$DOCKERFILE" \
+            --cache-from "type=registry,ref=$cache" \
+            --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
+            --tag "$IMAGE:$VERSION" --push .
 
       # Pushed before the proposal, like the app's own: a release names images that all exist.
       - name: Build and push the app's other images
         if: inputs.images != ''
         env:
+          APP: ${{ inputs.app }}
           IMAGES: ${{ inputs.images }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           while read -r line; do
             [ -z "$line" ] && continue
-            name="${line%%=*}" file="${line#*=}"
+            name="${line%%=*}" spec="${line#*=}" file="${spec%%#*}" stage=""
+            [[ "$spec" == *#* ]] && stage="${spec#*#}"
             image="${IMAGE%/*}/$name:$VERSION"
-            docker build --file "$file" -t "$image" .
-            docker push "$image"
+            cache="${IMAGE%/*}/build-cache/$GITHUB_REPOSITORY_ID-$APP:$(printf '%s' "$file" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-120)"
+            docker buildx build --platform linux/arm64 --provenance=false --file "$file" ${stage:+--target "$stage"} \
+              --cache-from "type=registry,ref=$cache" \
+              --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
+              --tag "$image" --push .
           done <<< "$IMAGES"
 
   propose:
